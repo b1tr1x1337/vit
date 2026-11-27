@@ -178,10 +178,15 @@
   }
 
   // ---------- расписание ----------
+  function roomLabel(r) {
+    if (!has(r)) return "";
+    var s = String(r).trim();
+    return /^\d/.test(s) ? "каб. " + s : s;
+  }
   function metaParts(p) {
     var t = S.ent.type, g = (p.groups || []).join(", ");
-    if (t === "group") return [has(p.room) ? "каб. " + p.room : "", p.teacher];
-    if (t === "teacher") return [has(p.room) ? "каб. " + p.room : "", g];
+    if (t === "group") return [roomLabel(p.room), p.teacher];
+    if (t === "teacher") return [roomLabel(p.room), g];
     return [g, p.teacher];
   }
   function metaHtml(p) {
@@ -198,16 +203,74 @@
   function cls(list) { return list.filter(Boolean).join(" "); }
   function num(p) { return has(p.n) ? esc(p.n) : "·"; }
 
+  function todayTarget() {
+    var w = S.weeks, i;
+    if (!w.length) return { wi: 0, di: 0, hasToday: false };
+    for (i = 0; i < w.length; i++) {
+      if (now.date >= w[i].start && now.date <= addDays(w[i].start, 6)) {
+        var wd = weekday(now.date);
+        return { wi: i, di: wd <= 5 ? wd : 0, hasToday: wd <= 5 };
+      }
+    }
+    return { wi: currentWeekIndex(), di: 0, hasToday: false };
+  }
+  function activeCourse() {
+    if (!S.ent || S.ent.type !== "group") return null;
+    var g = groupOf(S.ent.id);
+    return g ? g.course : null;
+  }
+  function courseLunch(course) {
+    if (!course) return null;
+    for (var i = 0; i < BELLS_LIST.length; i++) {
+      var b = BELLS_LIST[i];
+      if (b.lunch && b.lunch.indexOf(course) >= 0) {
+        var s = span([b.time]);
+        return { name: b.name, start: s[0], end: s[1], time: b.time };
+      }
+    }
+    return null;
+  }
+  function lunchInsidePair(p, lunch) {
+    if (!lunch || !p || !p.time || p.time.length < 2) return null;
+    for (var i = 0; i < p.time.length - 1; i++) {
+      var aEnd = span([p.time[i]])[1], bStart = span([p.time[i + 1]])[0];
+      if (lunch.start >= aEnd && lunch.end <= bStart) return lunch;
+    }
+    return null;
+  }
+  function breakHtml(prevEnd, nextStart, isToday, lunch) {
+    var gap = nextStart - prevEnd;
+    if (gap <= 0) return "";
+    var isNow = isToday && now.min >= prevEnd && now.min < nextStart;
+    var isLunch = lunch && lunch.start >= prevEnd && lunch.end <= nextStart && gap <= 40;
+    var isGap = !isLunch && gap >= 45;
+    var label = isLunch ? (isNow ? "Обед сейчас" : "Обед") : (isGap ? "Окно" : (isNow ? "Перемена сейчас" : "Перемена"));
+    var range = isLunch ? hm(lunch.start) + "–" + hm(lunch.end) : hm(prevEnd) + "–" + hm(nextStart);
+    var right = isNow ? "ещё " + dur(nextStart - now.min) : dur(gap);
+    return '<li class="' + cls(["day-brk", isLunch && "lunch", isGap && "gap", isNow && "now"]) + '">' +
+      '<span class="db-l"><span class="db-dot"></span><b>' + label + '</b><span class="db-t">' + range + '</span></span>' +
+      '<span class="db-d">' + right + "</span></li>";
+  }
+
   function render() {
     var w = S.weeks[S.wi];
     $("note").textContent = NOTE;
     $("note").hidden = !NOTE || !S.ent;
     $("bar").hidden = !w;
     if (!S.ent) { $("view").innerHTML = ""; return; }
-    if (!w) { $("view").innerHTML = '<div class="free glass"><b>Расписания пока нет</b>Скоро появится</div>'; return; }
+    if (!w) {
+      var offlineMiss = navigator.onLine === false && S.ent.type === "group" && !store[S.ent.id];
+      $("view").innerHTML = offlineMiss
+        ? '<div class="free glass"><b>Нет подключения к сети</b>Откройте эту группу один раз с интернетом — тогда расписание сохранится офлайн</div>'
+        : '<div class="free glass"><b>Расписания пока нет</b>Скоро появится</div>';
+      return;
+    }
     $("weekLabel").textContent = rangeLabel(w.start);
     $("prev").disabled = S.wi === 0;
     $("next").disabled = S.wi === S.weeks.length - 1;
+    var tgt = todayTarget();
+    var needToday = S.wi !== tgt.wi || (S.mode === "day" && tgt.hasToday && S.di !== tgt.di);
+    if ($("todayBtn")) $("todayBtn").hidden = !needToday;
     $("modeSeg").setAttribute("data-mode", S.mode);
     $("tabs").hidden = S.mode !== "day";
     $("tabs").innerHTML = SHORT.map(function (s, i) {
@@ -227,9 +290,13 @@
     real.forEach(function (p) { var st = status(p, true); if (st.now && !cur) cur = p; if (st.future && !nxt) nxt = p; });
     var p = cur || nxt; if (!p) return "";
     var st = status(p, true);
-    var label = cur ? "Сейчас" : "Далее · в " + hm(span(p.time)[0]);
+    var lunch = courseLunch(activeCourse());
+    var inLunch = cur ? lunchInsidePair(cur, lunch) : null;
+    var lunchNow = inLunch && now.min >= inLunch.start && now.min < inLunch.end;
+    var label = lunchNow ? "Обед" : (cur ? "Сейчас" : "Далее · в " + hm(span(p.time)[0]));
+    var leftTxt = lunchNow ? "ещё " + dur(inLunch.end - now.min) : (cur ? "ещё " + dur(st.left) : "через " + dur(st.inMin));
     return '<div class="hero glass"><div class="hero-top"><span class="eyebrow">' + (cur ? '<span class="pulse"></span>' : "") + label + (has(p.n) ? " · " + esc(p.n) + " пара" : "") + "</span>" +
-      '<span class="left">' + (cur ? "ещё " + dur(st.left) : "через " + dur(st.inMin)) + "</span></div>" +
+      '<span class="left">' + leftTxt + "</span></div>" +
       "<b>" + esc(p.subject) + "</b>" + metaHtml(p) +
       (cur ? '<div class="prog"><span style="width:' + Math.round(st.done * 100) + '%"></span></div>' : "") + "</div>";
   }
@@ -252,18 +319,40 @@
 
   function dayHtml(w) {
     var date = addDays(w.start, S.di), pairs = w.days[S.di] || [], isToday = date === now.date;
-    var html = '<div class="dayview"><div class="dayhead"><h2>' + DAYS[S.di] + "</h2><span>" + human(date) + (isToday ? " · сегодня" : "") + "</span></div>";
-    if (!pairs.some(function (p) { return p.subject; })) return html + '<div class="free glass"><b>Пар нет</b>Свободный день</div></div>';
-    var nextMarked = false;
-    html += '<ol class="list">' + pairs.map(function (p) {
+    var real = pairs.filter(function (p) { return p.subject; });
+    var sumHtml = "";
+    if (real.length) {
+      var allNum = real.every(function (p) { return has(p.n); });
+      var cnt = real.length + " " + (allNum ? plural(real.length, "пара", "пары", "пар") : plural(real.length, "занятие", "занятия", "занятий"));
+      var s0 = span(real[0].time)[0], s1 = span(real[real.length - 1].time)[1];
+      var exams = real.filter(function (p) { return p.exam; }).length;
+      sumHtml = '<p class="daysum">' + cnt + " · " + hm(s0) + "–" + hm(s1) +
+        (exams ? ' <span class="sum-exam">· ' + exams + " " + plural(exams, "экзамен", "экзамена", "экзаменов") + "</span>" : "") + "</p>";
+    }
+    var html = '<div class="dayview"><div class="dayhead"><div><h2>' + DAYS[S.di] + "</h2>" + sumHtml + '</div><span class="daydate">' + human(date) + (isToday ? " · сегодня" : "") + "</span></div>";
+    if (!real.length) return html + '<div class="free glass"><b>Пар нет</b>Свободный день</div></div>';
+    var lunch = courseLunch(activeCourse());
+    var nextMarked = false, itemsHtml = "";
+    pairs.forEach(function (p, idx) {
+      if (idx > 0 && pairs[idx - 1].time && pairs[idx - 1].time.length && p.time && p.time.length) {
+        itemsHtml += breakHtml(span(pairs[idx - 1].time)[1], span(p.time)[0], isToday, lunch);
+      }
       var st = status(p, isToday), badge = "";
+      var inLunch = p.subject ? lunchInsidePair(p, lunch) : null;
+      var lunchNow = inLunch && isToday && now.min >= inLunch.start && now.min < inLunch.end;
       if (p.exam && !/экзамен/i.test(p.subject)) badge = '<span class="badge exam">Важно</span>';
-      if (st.now) badge = '<span class="badge now">Сейчас · ещё ' + dur(st.left) + "</span>";
+      if (lunchNow) badge += '<span class="badge lunch">Обед · ещё ' + dur(inLunch.end - now.min) + "</span>";
+      else if (st.now) badge = '<span class="badge now">Сейчас · ещё ' + dur(st.left) + "</span>";
       else if (st.future && !nextMarked) { nextMarked = true; badge += '<span class="badge next">Далее</span>'; }
-      return '<li class="' + cls(["pair glass", p.exam && "exam", !p.subject && "empty", st.now && "now", st.past && "past"]) + '">' +
+      var lunchTag = inLunch
+        ? '<div class="' + cls(["pair-lunch", lunchNow && "now"]) + '">' +
+          (lunchNow ? "Обед сейчас · ещё " + dur(inLunch.end - now.min) : "Обед · " + hm(inLunch.start) + "–" + hm(inLunch.end)) + "</div>"
+        : "";
+      itemsHtml += '<li class="' + cls(["pair glass", p.exam && "exam", !p.subject && "empty", st.now && "now", st.past && "past"]) + '">' +
         '<div class="time"><span class="num">' + num(p) + "</span>" + p.time.map(function (t) { return '<span class="t">' + fmt(t) + "</span>"; }).join("") + "</div>" +
-        "<div>" + (badge ? "<div>" + badge + "</div>" : "") + '<div class="subj-l">' + (p.subject ? esc(p.subject) : "Окно") + "</div>" + (p.subject ? metaHtml(p) : "") + "</div></li>";
-    }).join("") + "</ol></div>";
+        "<div>" + (badge ? "<div>" + badge + "</div>" : "") + '<div class="subj-l">' + (p.subject ? esc(p.subject) : "Окно") + "</div>" + (p.subject ? metaHtml(p) + lunchTag : "") + "</div></li>";
+    });
+    html += '<ol class="list">' + itemsHtml + "</ol></div>";
     return html;
   }
 
@@ -460,6 +549,122 @@
   $("view").addEventListener("keydown", function (e) { var c = e.target.closest(".daycard"); if (c && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openDay(+c.getAttribute("data-i")); } });
   $("prev").addEventListener("click", function () { if (S.wi > 0) { S.wi--; S.di = 0; render(); } });
   $("next").addEventListener("click", function () { if (S.wi < S.weeks.length - 1) { S.wi++; S.di = 0; render(); } });
+  if ($("todayBtn")) $("todayBtn").addEventListener("click", function () {
+    if (!S.weeks.length) return;
+    var tgt = todayTarget();
+    S.wi = tgt.wi;
+    if (S.mode === "day") S.di = tgt.hasToday ? tgt.di : defaultDay();
+    render();
+    try { window.scrollTo({ top: 0, behavior: "smooth" }); } catch (err) { window.scrollTo(0, 0); }
+  });
+
+  // ---------- PWA: офлайн, установка и проверка обновлений ----------
+  var loadedVersion = null, lastVerCheck = 0, waitingSW = null, deferredInstall = null, toastDismissed = false;
+  function formatUpdated(iso) {
+    if (!iso) return "";
+    var m = String(iso).match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+    if (!m) return "";
+    return "Обновлено " + +m[3] + " " + MONTHS[+m[2] - 1].slice(0, 3) + ", " + m[4] + ":" + m[5];
+  }
+  function showUpdatedAt(iso) {
+    var el = $("updatedInfo");
+    if (!el) return;
+    var txt = formatUpdated(iso);
+    el.textContent = txt;
+    el.hidden = !txt;
+  }
+  function syncOnline() {
+    var bar = $("offlineBar");
+    if (bar) bar.hidden = navigator.onLine !== false;
+  }
+  function showUpdateToast(sub) {
+    var toast = $("updateToast");
+    if (!toast || toastDismissed) return;
+    if ($("toastSub")) $("toastSub").textContent = sub || "Нажмите, чтобы загрузить свежую версию";
+    toast.hidden = false;
+  }
+  function checkVersion(initial) {
+    if (typeof fetch !== "function" || !/^https?:$/.test(location.protocol)) return;
+    var nowMs = Date.now();
+    if (!initial && nowMs - lastVerCheck < 30000) return;
+    lastVerCheck = nowMs;
+    fetch("version.json?t=" + nowMs, { cache: "no-store" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) {
+        if (!d || !d.version) return;
+        if (d.updatedAt) { LS.set("vit-updated", d.updatedAt); showUpdatedAt(d.updatedAt); }
+        if (!loadedVersion) { loadedVersion = d.version; return; }
+        if (d.version !== loadedVersion) {
+          toastDismissed = false;
+          showUpdateToast(d.summary ? "Обновлено: " + d.summary : "Нажмите, чтобы загрузить свежую версию");
+        }
+      })
+      .catch(function () {});
+  }
+  if ($("toastReload")) $("toastReload").addEventListener("click", function () {
+    if (waitingSW) {
+      try { waitingSW.postMessage({ type: "SKIP_WAITING" }); } catch (e) {}
+      setTimeout(function () { location.reload(); }, 450);
+    } else {
+      location.reload();
+    }
+  });
+  if ($("toastClose")) $("toastClose").addEventListener("click", function () {
+    toastDismissed = true;
+    if ($("updateToast")) $("updateToast").hidden = true;
+  });
+
+  window.addEventListener("online", function () { syncOnline(); checkVersion(false); if (S.ent) render(); });
+  window.addEventListener("offline", function () { syncOnline(); if (S.ent) render(); });
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) checkVersion(false); });
+  syncOnline();
+  showUpdatedAt(LS.get("vit-updated"));
+
+  window.addEventListener("beforeinstallprompt", function (e) {
+    e.preventDefault();
+    deferredInstall = e;
+    if ($("installWrap") && LS.get("vit-install-hide") !== "1") $("installWrap").hidden = false;
+  });
+  window.addEventListener("appinstalled", function () {
+    deferredInstall = null;
+    if ($("installWrap")) $("installWrap").hidden = true;
+  });
+  if ($("installBtn")) $("installBtn").addEventListener("click", function () {
+    if (!deferredInstall) return;
+    var p = deferredInstall; deferredInstall = null;
+    p.prompt();
+    if (p.userChoice) p.userChoice.then(function () { if ($("installWrap")) $("installWrap").hidden = true; });
+  });
+  if ($("installClose")) $("installClose").addEventListener("click", function () {
+    LS.set("vit-install-hide", "1");
+    if ($("installWrap")) $("installWrap").hidden = true;
+  });
+
+  if ("serviceWorker" in navigator && /^https?:$/.test(location.protocol)) {
+    window.addEventListener("load", function () {
+      var reloaded = false, hadController = !!navigator.serviceWorker.controller;
+      navigator.serviceWorker.addEventListener("controllerchange", function () {
+        if (hadController && !reloaded) { reloaded = true; location.reload(); }
+        hadController = true;
+      });
+      navigator.serviceWorker.register("sw.js").then(function (reg) {
+        if (reg.waiting) { waitingSW = reg.waiting; showUpdateToast("Доступна новая версия приложения"); }
+        reg.addEventListener("updatefound", function () {
+          var nw = reg.installing;
+          if (!nw) return;
+          nw.addEventListener("statechange", function () {
+            if (nw.state === "installed" && navigator.serviceWorker.controller) {
+              waitingSW = nw;
+              toastDismissed = false;
+              showUpdateToast("Доступна новая версия приложения");
+            }
+          });
+        });
+      }).catch(function () {});
+    });
+  }
+  checkVersion(true);
+  setInterval(function () { if (!document.hidden) checkVersion(false); }, 300000);
 
   document.addEventListener("keydown", function (e) {
     if (e.key === "Escape") return closeSheets();
